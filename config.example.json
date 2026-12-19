@@ -1,0 +1,12 @@
+{
+  "port": 8787,
+  "apiKey": "sk-REPLACE_WITH_YOUR_API_KEY",
+  "baseUrl": "https://api.deepseek.com/chat/completions",
+  "model": "deepseek-flash",
+  "school": "",
+  "thinking": true,
+  "reasoningEffort": "low",
+  "webSearch": true,
+  "maxTokens": 4096,
+  "cache": true
+}
