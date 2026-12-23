@@ -38,15 +38,25 @@ const SYS = [
   '- multiple：每个正确项各占一个元素，必须逐字复制 optionsList 中的原文，按 optionsList 的先后顺序',
   '- judgement：answers 恰好 1 个元素，只填「对」或「错」。先独立判断命题真假，不要被选项顺序牵着走',
   '- completion：按空的先后顺序，每个空一个元素，答案尽量简短',
-  '- 其他类型：给最简洁的答案',
+  '- type 为 unknown 或其他类型：依据 optionsList 作答；若该题有多个正确选项（多选题），必须把所有正确项都列出，不能只给一个',
   '',
+  '无论什么题型，都禁止只返回选项字母（如 "A"、"A."、"ABD"），必须返回 optionsList 中选项的原文。',
   '无法理解题目、或必须看到图片/材料才能判断时，返回 {"answers":[]}。',
   '不要臆造 optionsList 里不存在的文字。'
 ]
   .filter(Boolean)
   .join('\n');
 
-const log = (...a) => console.log(`[${new Date().toLocaleTimeString('zh-CN')}]`, ...a);
+const LOG_FILE = path.join(DIR, 'relay.log');
+const log = (...a) => {
+  const line = `[${new Date().toLocaleTimeString('zh-CN')}] ${a
+    .map((x) => (typeof x === 'string' ? x : JSON.stringify(x)))
+    .join(' ')}`;
+  console.log(line);
+  try {
+    fs.appendFileSync(LOG_FILE, line + '\n');
+  } catch {}
+};
 
 /** OCS 占位符传过来的一律是字符串，这里统一转布尔 */
 function asBool(v, def) {
@@ -117,6 +127,36 @@ function resolveOne(answer, options, type) {
     return i;
   }
   return options.findIndex((o) => hit(answer, o));
+}
+
+/** 选项字母串（A / A. / ABD / A,B,D / A、B、D）→ 选项下标数组 */
+function letterIndexes(answer, options) {
+  const raw = String(answer ?? '').trim();
+  if (!/^[A-Ha-h](?:\s*[.,，、;；/|]?\s*[A-Ha-h])*[.、．)）:：]?$/.test(raw)) return [];
+  const idxs = [];
+  for (const L of raw.toUpperCase().match(/[A-H]/g) || []) {
+    const i = L.charCodeAt(0) - 65;
+    if (options[i] !== undefined && !idxs.includes(i)) idxs.push(i);
+  }
+  return idxs;
+}
+
+/** 一条模型答案 → 选项下标数组（支持字母、字母串、原文） */
+function resolveAnswer(answer, options, type) {
+  if (type === 'judgement') {
+    const j = pickJudgement(answer, options);
+    return j >= 0 ? [j] : [];
+  }
+  const idxs = letterIndexes(answer, options);
+  if (idxs.length) return idxs;
+  const i = resolveOne(answer, options, type);
+  return i >= 0 ? [i] : [];
+}
+
+/** 旧的坏缓存（如 ["A."]、单字母）不采用 */
+function isBadCache(v) {
+  if (!Array.isArray(v) || !v.length) return true;
+  return v.every((s) => /^[A-Ha-h][.、．)）:：]?$/.test(String(s).trim()));
 }
 
 /** 从可能带围栏/前言的文本里抠出 JSON */
@@ -217,7 +257,7 @@ async function askInner({ title, options, type, thinking, search }) {
     .update(`${type}|${title}|${opts.join('\u0001')}|${useThinking}|${useSearch}|${CFG.model}`)
     .digest('hex');
 
-  if (CFG.cache !== false && cache[key]) {
+  if (CFG.cache !== false && cache[key] && !isBadCache(cache[key])) {
     return { answers: cache[key], cached: true, mode, searched: false };
   }
 
@@ -249,9 +289,11 @@ async function askInner({ title, options, type, thinking, search }) {
     answers = Array.isArray(data && data.answers) ? data.answers.map((x) => String(x).trim()).filter(Boolean) : [];
   }
 
-  // 选择题：校验答案是否真的能落到某个选项上，落不上就重试一次
+  // 选择题：只要给了选项就做匹配校验（包括 OCS 没识别出题型的 type=unknown）
   const needMatch = type === 'single' || type === 'multiple' || type === 'judgement';
-  let bad = needMatch && answers.length > 0 && answers.some((a) => resolveOne(a, opts, type) < 0);
+  const choiceLike = !!opts.length && (needMatch || type === '');
+  const matchType = type || 'multiple';
+  let bad = choiceLike && answers.length > 0 && answers.some((a) => resolveAnswer(a, opts, matchType).length === 0);
 
   if (bad && opts.length) {
     log(`答案对不上选项，重试一次: ${JSON.stringify(answers)}`);
@@ -261,7 +303,7 @@ async function askInner({ title, options, type, thinking, search }) {
       {
         role: 'user',
         content:
-          '你上一轮的 answers 无法匹配到任何一个选项。可选选项只有这些，必须逐字复制其中一项：\n' +
+          '你上一轮的 answers 无法匹配到任何一个选项。可选选项只有这些，必须逐字复制其中一项（不要只返回字母；多选题必须列出全部正确选项）：\n' +
           opts.map((o, i) => `${i + 1}. ${o}`).join('\n') +
           '\n请重新只输出 {"answers":["..."]}。'
       }
@@ -275,12 +317,12 @@ async function askInner({ title, options, type, thinking, search }) {
 
   // 落选项：返回 OCS 传入的原文，保证它自己也能匹配上
   let out = answers;
-  if (needMatch && opts.length) {
-    const picked = [];
+  if (choiceLike) {
+    const idxSet = new Set();
     for (const a of answers) {
-      const i = resolveOne(a, opts, type);
-      if (i >= 0 && !picked.includes(opts[i])) picked.push(opts[i]);
+      for (const i of resolveAnswer(a, opts, matchType)) idxSet.add(i);
     }
+    const picked = [...idxSet].sort((x, y) => x - y).map((i) => opts[i]);
     out = type === 'single' || type === 'judgement' ? picked.slice(0, 1) : picked;
   }
 
