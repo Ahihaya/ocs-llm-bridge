@@ -1,20 +1,22 @@
 @echo off
 cd /d "%~dp0"
-title LLM relay - do not close
-
 netstat -ano | findstr ":8787" | findstr "LISTENING" >nul
 if not errorlevel 1 (
-  echo [!] Port 8787 is already in use - the relay is probably running.
-  echo     Open http://127.0.0.1:8787/ to test.
-  echo     To restart, run stop.bat first.
+  echo [!] Relay is already listening on port 8787.
+  echo     Test: http://127.0.0.1:8787/health
+  echo     Restart: run stop.bat first, then start.bat.
   echo.
-  pause
+  timeout /t 3 >nul
   exit /b
 )
 
-echo Starting relay...
+echo Starting relay in background...
+wscript.exe "%~dp0start-hidden.vbs"
+timeout /t 2 >nul
+curl -s -m 5 http://127.0.0.1:8787/health
 echo.
-node server.mjs
 echo.
-echo Relay stopped. Press any key to close.
-pause >nul
+echo Relay is running in background. Log: %~dp0relay.log
+echo Stop it with stop.bat. Check status with status.bat.
+echo.
+timeout /t 4 >nul

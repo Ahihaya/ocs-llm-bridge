@@ -73,7 +73,6 @@ const log = (...a) => {
   const line = `[${new Date().toLocaleTimeString('zh-CN')}] ${a
     .map((x) => (typeof x === 'string' ? x : JSON.stringify(x)))
     .join(' ')}`;
-  console.log(line);
   try {
     fs.appendFileSync(LOG_FILE, line + '\n');
   } catch {}

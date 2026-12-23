@@ -93,7 +93,7 @@ API Key 不出本机、不受页面 CSP 限制，带缓存去重和答案格式�
 
 ### 第 2 步：启动中继
 
-Windows 直接双击 `start.bat`，或者命令行：
+Windows 直接双击 `start.bat`（会在后台静默启动，并自动打印健康检查结果），或者命令行：
 
 ```bash
 node server.mjs
@@ -106,7 +106,7 @@ node server.mjs
 OpenCode Go 模型: deepseek-v4.1-flash | 搜索: DeepSeek deepseek-flash | 思考: 开 | 联网: 开
 ```
 
-**保持这个窗口开着**（双击 `start.bat` 的情况）。关掉窗口或按 Ctrl+C 中继就停了。
+启动成功后 `start.bat` 窗口会自动关闭，中继在后台运行，日志写入 `relay.log`。要停止请双击 `stop.bat`。
 
 ### 第 3 步：自检
 
@@ -160,7 +160,7 @@ OpenCode Go 模型: deepseek-v4.1-flash | 搜索: DeepSeek deepseek-flash | 思�
 
 | 操作 | 做法 |
 |---|---|
-| 启动中继 | 双击 `start.bat`，窗口别关 |
+| 启动中继 | 双击 `start.bat`，后台静默运行，无需保留窗口 |
 | 停止中继 | 双击 `stop.bat` |
 | 查看状态 | 双击 `status.bat`（显示健康状态和最近 15 条日志） |
 | 清空缓存 | 停止中继，删除 `cache.json`，再启动 |
@@ -304,7 +304,11 @@ OCS 5.8.0 的判断分支不走 `splitAnswer`，直接用原始答案字符串�
 
 **一点都连不上**
 
-双击 `status.bat` 看端口是否在监听；在命令行运行 `node server.mjs` 可以直接看到报错。
+双击 `status.bat` 看端口是否在监听并查看最近日志；也可以直接打开 `relay.log`。
+
+**OCS 报「题库请求超时」但中继进程还在**
+
+旧版 `start.bat` 会保留控制台窗口，Windows 控制台进入“选择/暂停”状态后 Node 写 `console.log` 会被冻结，表现为端口还在监听但请求永远不返回。现在已改为 `wscript` + `start-hidden.vbs` 后台启动，并且中继只写 `relay.log` 不写控制台；重新运行一次 `stop.bat`、`start.bat` 即可恢复。
 
 ---
 
