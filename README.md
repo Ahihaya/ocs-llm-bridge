@@ -2,21 +2,21 @@
 
 给 [OCS 网课助手](https://docs.ocsjs.com/) 用的本地 LLM 答题中继。
 
-OCS 通过「题库配置」把题目发到本机中继，中继调用 DeepSeek（或任何 OpenAI 兼容接口），再把答案按 OCS 能正确匹配的格式返回。
+OCS 通过「题库配置」把题目发到本机中继，中继调用 OpenCode Go（OpenAI 兼容接口，默认 `deepseek-v4.1-flash`），再把答案按 OCS 能正确匹配的格式返回。
 
 ---
 
 ## 解决了什么痛点
 
-**一句话**：OCS 的题库配置理论上可以直接指向 DeepSeek 的 API，但**直接配基本跑不出去**，就算跑通了，返回的格式也常常是错的。这个中继就是把这些坑一次性填掉的中间层。
+**一句话**：OCS 的题库配置理论上可以直接指向模型 API，但**直接配基本跑不出去**，就算跑通了，返回的格式也常常是错的。这个中继就是把这些坑一次性填掉的中间层。
 
 | 痛点 | 具体原因 | 中继怎么解决 |
 |---|---|---|
 | 自定义 API 直接配连不上 | ① `Authorization` 必须是 `Bearer sk-...`，少了 `Bearer ` 即使 key 正确也报 401；② 网课页面的 CSP（以及浏览器的本地网络访问限制）会拦截页面内的 `fetch` 到 localhost 或外网接口 | Key 只在本地 `config.json` 里，中继自动拼 `Bearer`；OCS 侧改用油猴 `GM_xmlhttpRequest` 访问本机，绕开页面 CSP |
 | 报错全是 `TypeError: Failed to fetch` | OCS 的 `request()` 不检查 `response.ok`，401 也被当正常 JSON 解析；所有网络异常都被压成同一句 TypeError，根本看不出是 key 错、跨域还是服务没开 | 中继返回结构化错误并写入 `relay.log`，网络层错误和业务错误分得清 |
-| 模型名过期 | 旧配置写的 `deepseek-chat` 已下线，现在只有 `deepseek-flash` / `deepseek-v4-pro`，用旧名直接 400 | 默认模型改为 `deepseek-flash` |
-| 思考模式导致空答案 | 现在的 DeepSeek 思考模式**默认开启**，`max_tokens` 给小了会被思考过程吃光，返回 `finish_reason: length`、`content` 为空 | 显式配置 `max_tokens: 4096`，并检查 `finish_reason` 和空内容 |
-| 联网与 JSON 模式冲突 | 声明 `deepseek_web_search` 时不能带 `response_format`，否则 400；此时模型输出不保证是纯 JSON | 联网时自动去掉 `response_format`，从文本里提取 JSON；提取不到自动回退为不联网重试一次 |
+| 模型名过期 | 旧配置写的 `deepseek-chat` 已下线；OpenCode 上需要选平台实际提供的模型 ID | 默认模型改为 OpenCode Go 的 `deepseek-v4.1-flash` |
+| 思考模式导致空答案 | 思考会消耗大量 token，`max_tokens` 给小了会被思考过程吃光，返回 `finish_reason: length`、`content` 为空 | 显式配置 `max_tokens: 4096`，用 `reasoning_effort` 控档，并检查 `finish_reason` 和空内容 |
+| 联网与 JSON 模式冲突 | 带工具调用时 `response_format: json_object` 可能不兼容，模型输出不保证是纯 JSON | 带工具时自动去掉 `response_format`，从文本里提取 JSON；提取不到自动回退为不带工具重试一次 |
 | 判断题「无法选择」 | OCS 5.8.0 的判断题分支不走 `splitAnswer`；若返回 `["A. 错"]`，会被 `clearString` 清洗成 `a错`，永远匹配不上，界面显示“无法选择，可能是题库答案错误” | 判断题返回裸词「对/错」，并通过 `mode: text` 让 OCS 的 handler 原样接收 |
 | 答案对不上选项 | 模型可能返回描述性文字；OCS 的相似度匹配阈值只有 0.6，容易静默选错 | 返回前校验答案能否落到某个选项上，落不上就带上选项列表重试一次 |
 | 重复调用慢又费钱 | OCS 会对同一题并发重复请求；同一门课的题也会反复出现 | 并发去重 + 结果缓存（`cache.json`） |
@@ -30,11 +30,11 @@ OCS 通过「题库配置」把题目发到本机中继，中继调用 DeepSeek�
 ## 它是怎么工作的
 
 ```
-课程页面 → OCS 读取题目 → 本机中继 127.0.0.1:8787 → DeepSeek
-                                    ↓
-                              整理答案格式
-                                    ↓
-                         OCS 匹配选项并填回页面
+课程页面 → OCS 读取题目 → 本机中继 127.0.0.1:8787 → OpenCode Go API
+                                    ↓                       ↑
+                              整理答案格式        （需要时）模型调用 web_search
+                                    ↓                       ↓
+                         OCS 匹配选项并填回页面      搜狗搜索（必应兜底）
 ```
 
 API Key 不出本机、不受页面 CSP 限制，带缓存去重和答案格式校验。
@@ -44,7 +44,8 @@ API Key 不出本机、不受页面 CSP 限制，带缓存去重和答案格式�
 ## 功能特性
 
 - 支持 **单选、多选、判断、填空** 四种题型
-- **思考模式**（`thinking`）与 **联网搜索**（`deepseek_web_search`）独立开关
+- **思考模式**（`thinking` / `reasoning_effort`）与 **联网搜索**（模型 function calling `web_search`）独立开关
+- **搜索工具**：模型自己判断是否搜索并生成关键词，最多 3 轮；优先 OpenCode 托管搜索，未开启时用搜狗，失败用必应兜底
 - **答案校验**：模型给的答案对不上任何选项时自动重试一次
 - **并发去重**：同一道题的并发请求合并为一次模型调用
 - **结果缓存**（`cache.json`）：重复题 0ms 返回
@@ -57,7 +58,7 @@ API Key 不出本机、不受页面 CSP 限制，带缓存去重和答案格式�
 
 - Node.js 18+（实测 v24）
 - Windows（已提供 `start.bat` / `stop.bat` / `status.bat`）；Linux / macOS 直接 `node server.mjs`
-- 一个可用的模型 API Key（DeepSeek 或其他 OpenAI 兼容服务）
+- 一个可用的 OpenCode API Key，且对应工作区有 Go 订阅（或 Console 余额）
 
 ---
 
@@ -70,9 +71,9 @@ API Key 不出本机、不受页面 CSP 限制，带缓存去重和答案格式�
 ```json
 {
   "port": 8787,
-  "apiKey": "sk-REPLACE_WITH_YOUR_API_KEY",
-  "baseUrl": "https://api.deepseek.com/chat/completions",
-  "model": "deepseek-flash",
+  "apiKey": "oc_sk_REPLACE_WITH_YOUR_OPENCODE_API_KEY",
+  "baseUrl": "https://opencode.ai/inference/go/openai/v1/chat/completions",
+  "model": "deepseek-v4.1-flash",
   "school": "",
   "thinking": true,
   "reasoningEffort": "low",
@@ -98,7 +99,7 @@ node server.mjs
 
 ```
 中继已启动: http://127.0.0.1:8787
-模型: deepseek-flash | 思考: 开 | 联网: 开
+OpenCode Go 模型: deepseek-v4.1-flash | 思考: 开 | 联网: 开
 ```
 
 **保持这个窗口开着**（双击 `start.bat` 的情况）。关掉窗口或按 Ctrl+C 中继就停了。
@@ -110,7 +111,7 @@ node server.mjs
 也可以只检查健康状态：<http://127.0.0.1:8787/health>，正常返回：
 
 ```json
-{ "ok": true, "model": "deepseek-flash", "keySet": true, "thinking": true, "webSearch": true }
+{ "ok": true, "provider": "opencode-go", "model": "deepseek-v4.1-flash", "keySet": true, "thinking": true, "webSearch": true, "searchBackend": "opencode→sogou→bing" }
 ```
 
 ### 第 4 步：在 OCS 里配置题库
@@ -193,12 +194,13 @@ node server.mjs
 
 | 组合 | 说明 |
 |---|---|
-| 思考开 + 联网关 | 默认，大多数课程题 1~8 秒 |
-| 思考开 + 联网开 | 深度搜索，15~30 秒，适合校情题、时效题 |
-| 思考关 + 联网关 | 最快，简单题 |
-| 思考关 + 联网开 | 快速联网，2 秒左右 |
+| 思考开 + 联网关 | 普通知识题，约 1~5 秒 |
+| 思考开 + 联网开 | 模型按需调用搜索，校情题/时效题约 5~25 秒 |
+| 思考关 + 联网关 | 最快，简单题约 1 秒 |
+| 思考关 + 联网开 | 需要搜索时仍会搜索，但思考更省 token |
 
-> 联网搜索只有 `deepseek-flash` 支持，模型请保持 `deepseek-flash`。
+> `thinking` 开时按 `reasoningEffort` 传 `reasoning_effort`（`low` / `high` / `max`）；关时传 `none`。
+> 联网搜索通过模型 function calling 调用 `web_search` 工具实现：模型决定是否搜索、生成关键词，中继优先调用 OpenCode Console 托管搜索（同一 Key），该工作区未开启时自动用搜狗抓取结果（失败用必应兜底）后交回模型作答。
 
 ---
 
@@ -208,11 +210,11 @@ node server.mjs
 |---|---|
 | `port` | 监听端口，默认 8787 |
 | `apiKey` | 模型服务 API Key（切勿提交到仓库） |
-| `baseUrl` | 对话接口地址，默认 `https://api.deepseek.com/chat/completions` |
-| `model` | 模型名，默认 `deepseek-flash` |
+| `baseUrl` | 对话接口地址，默认 `https://opencode.ai/inference/go/openai/v1/chat/completions` |
+| `model` | 模型 ID，默认 `deepseek-v4.1-flash`（Go 订阅模型） |
 | `school` | 学校名，用于校情题提示词；留空则不加 |
 | `thinking` | 默认是否开启思考模式 |
-| `reasoningEffort` | 思考强度：`low` / `high` / `max` |
+| `reasoningEffort` | 思考强度：`low` / `high` / `max`（关闭思考时为 `none`） |
 | `webSearch` | 默认是否开启联网搜索 |
 | `maxTokens` | 输出 token 上限 |
 | `cache` | 是否启用缓存 |
@@ -273,7 +275,25 @@ OCS 5.8.0 的判断分支不走 `splitAnswer`，直接用原始答案字符串�
 
 **回答为空或被截断**
 
-联网模式下 DeepSeek 不允许带 `response_format`，模型可能输出非 JSON；中继会自动回退为不联网重试一次。若仍为空，查看 `relay.log` 里的 `ERROR` 行。
+联网模式下带工具时没有 `response_format` 兜底，模型可能输出非 JSON；中继会自动回退为不带工具重试一次。若仍为空，查看 `relay.log` 里的 `ERROR` 行。
+
+**返回 `模型 HTTP 402` / `403`**
+
+- `402`：OpenCode Console 余额为空，或 Go 订阅的额度用尽；去 OpenCode Console 的 Billing 充值/查看额度。
+- `403`：`*-free` 免费模型只能在 OpenCode 客户端内使用，外部 API 即使有 Key 也会被拒。请用 Go 订阅模型（如 `deepseek-v4.1-flash`，接口在 `/inference/go/...`）或付费 Console 模型。
+
+**搜索没有生效**
+
+OpenCode 自带的 Hosted Web Search 接口 `/console/api/websearch` 对当前 Go 工作区返回 404（未开启），所以中继改为执行 `web_search` 函数工具：模型决定搜索并给关键词，中继优先尝试 OpenCode 托管搜索，不可用时抓搜狗/Bing 结果喂回模型。`relay.log` 里能看到 `↳ 搜索(n,source): 关键词`。
+
+**多选题显示「给出的答案和选项不匹配」**
+
+可能原因有两个，均已在中继里处理：
+
+- 模型只返回了字母（如 `A.`、`ABD`）：中继会把字母按当前题目的选项顺序映射回选项原文；同时提示词禁止只返回字母。
+- 缓存里存过旧的坏答案：启动时会跳过 `["A."]` 这类缓存值，也可以手动删除 `cache.json` 后重启。
+
+另外，OCS 少数多选题会以 `type: unknown` 发来，中继现在同样按选择题做匹配校验与重试。
 
 **一点都连不上**
 

@@ -47,6 +47,33 @@ const SYS = [
   .filter(Boolean)
   .join('\n');
 
+const SEARCH_HINT =
+  '你可以使用 web_search 工具搜索公开互联网。仅当题目涉及近期信息、本校校史校情、课程特定事实或你不确定的知识点时调用，普通知识题不要调用；最多调用 2 次。' +
+  '搜索后必须依据搜索结果作答，最终仍然只输出一个 JSON 对象 {"answers":["..."]}，不要解释、不要 Markdown、不要代码块。';
+
+const WEB_SEARCH_TOOL = [
+  {
+    type: 'function',
+    function: {
+      name: 'web_search',
+      description: '搜索公开互联网，返回最多 6 条结果的标题、链接和摘要。适合核实近期信息、校史校情、课程特定事实或不确定的知识点。',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '搜索关键词，尽量简洁' }
+        },
+        required: ['query']
+      }
+    }
+  }
+];
+
+const UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36';
+
+// OpenCode Console 托管搜索：null=未探测，true=可用，false=当前工作区未开启/无权限
+let opencodeSearchState = null;
+
 const LOG_FILE = path.join(DIR, 'relay.log');
 const log = (...a) => {
   const line = `[${new Date().toLocaleTimeString('zh-CN')}] ${a
@@ -57,6 +84,169 @@ const log = (...a) => {
     fs.appendFileSync(LOG_FILE, line + '\n');
   } catch {}
 };
+
+function decodeEntities(s) {
+  return String(s || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCharCode(+d));
+}
+
+function stripTags(s) {
+  return decodeEntities(
+    String(s || '')
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+  )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** 解析搜狗结果页里内嵌的 JSON 数据 */
+function parseSogou(html, limit = 6) {
+  const scripts = [...String(html).matchAll(/<script[^>]*type="application\/json"[^>]*>([\s\S]*?)<\/script>/gi)].map(
+    (m) => m[1]
+  );
+  const out = [];
+  const seen = new Set();
+  for (const s of scripts) {
+    try {
+      const j = JSON.parse(s);
+      if (!j || typeof j.url !== 'string' || !j.url.startsWith('http') || typeof j.title !== 'string') continue;
+      const title = stripTags(j.title);
+      if (!title || seen.has(j.url)) continue;
+      seen.add(j.url);
+      out.push({
+        title,
+        url: j.url,
+        snippet: stripTags(j.content || j.summary || '').slice(0, 500),
+        date: j.date || ''
+      });
+      if (out.length >= limit) break;
+    } catch {}
+  }
+  return out;
+}
+
+/** 解析必应结果页（兜底） */
+function parseBing(html, limit = 6) {
+  const parts = String(html).split(/<li class="b_algo"/i).slice(1);
+  const out = [];
+  for (const part of parts) {
+    const block = part.split(/<li class="b_algo"/i)[0];
+    const m = block.match(/<h2[^>]*>[\s\S]*?<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
+    if (!m) continue;
+    let url = decodeEntities(m[1]);
+    const b = url.match(/[?&]u=a1([^&]+)/);
+    if (b) {
+      try {
+        url = Buffer.from(b[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8') || url;
+      } catch {}
+    }
+    const title = stripTags(m[2]);
+    const p = block.match(/<p[^>]*>([\s\S]*?)<\/p>/i);
+    if (title) out.push({ title, url, snippet: p ? stripTags(p[1]).slice(0, 500) : '' });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+/** OpenCode Console 托管搜索（同一个 API Key）。当前 Go 工作区通常未开启，会返回 404 */
+async function opencodeWebSearch(q, timeoutMs) {
+  if (opencodeSearchState === false) return null;
+  try {
+    const res = await fetch('https://opencode.ai/console/api/websearch', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${CFG.apiKey}`,
+        'Content-Type': 'application/json',
+        'User-Agent': UA,
+        'x-opencode-session': 'ocs-llm-bridge'
+      },
+      body: JSON.stringify({ query: q }),
+      signal: AbortSignal.timeout(Math.max(2500, timeoutMs))
+    });
+    if ([404, 403, 451].includes(res.status)) {
+      opencodeSearchState = false;
+      return null;
+    }
+    if (!res.ok) return null;
+    const j = await res.json();
+    if (Array.isArray(j.results) && j.results.length) {
+      opencodeSearchState = true;
+      return j.results
+        .map((r) => ({ title: stripTags(r.title || ''), url: r.url, snippet: stripTags(r.content || '').slice(0, 500) }))
+        .filter((r) => r.url)
+        .slice(0, 6);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** 公开网页搜索：优先 OpenCode 托管搜索，其次搜狗（中文结果好），最后必应兜底 */
+async function webSearch(query, timeoutMs = 15000) {
+  const q = String(query || '').trim().slice(0, 200);
+  if (!q) return { query: q, results: [], error: '搜索关键词为空' };
+  const errors = [];
+  const commonHeaders = {
+    'User-Agent': UA,
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'
+  };
+  const deadline = Date.now() + Math.max(4000, timeoutMs);
+
+  if (opencodeSearchState !== false) {
+    const oc = await opencodeWebSearch(q, Math.min(7000, Math.max(3000, deadline - Date.now() - 2000)));
+    if (oc && oc.length) return { query: q, results: oc, source: 'opencode' };
+  }
+
+  try {
+    const res = await fetch(`https://www.sogou.com/web?query=${encodeURIComponent(q)}`, {
+      headers: commonHeaders,
+      signal: AbortSignal.timeout(Math.max(2000, deadline - Date.now()))
+    });
+    if (res.ok) {
+      const html = await res.text();
+      const results = parseSogou(html, 6);
+      if (results.length) return { query: q, results, source: 'sogou' };
+      errors.push('sogou empty');
+    } else {
+      errors.push(`sogou HTTP ${res.status}`);
+    }
+  } catch (e) {
+    errors.push(`sogou ${e.message}`);
+  }
+
+  const left = deadline - Date.now();
+  if (left > 1500) {
+    try {
+      const res = await fetch(
+        `https://cn.bing.com/search?q=${encodeURIComponent(q)}&count=8&setlang=zh-CN&cc=CN`,
+        { headers: commonHeaders, signal: AbortSignal.timeout(left) }
+      );
+      if (res.ok) {
+        const html = await res.text();
+        const results = parseBing(html, 6);
+        if (results.length) return { query: q, results, source: 'bing' };
+        errors.push('bing empty');
+      } else {
+        errors.push(`bing HTTP ${res.status}`);
+      }
+    } catch (e) {
+      errors.push(`bing ${e.message}`);
+    }
+  }
+
+  return { query: q, results: [], error: errors.join('; ') };
+}
 
 /** OCS 占位符传过来的一律是字符串，这里统一转布尔 */
 function asBool(v, def) {
@@ -173,59 +363,127 @@ function extractJson(text) {
 }
 
 async function callModel(payload, timeoutMs) {
-  const url = CFG.baseUrl || 'https://api.deepseek.com/chat/completions';
+  const url = CFG.baseUrl || 'https://opencode.ai/inference/go/openai/v1/chat/completions';
   const headers = {
     'Content-Type': 'application/json',
-    Authorization: `Bearer ${CFG.apiKey}`
+    Authorization: `Bearer ${CFG.apiKey}`,
+    'User-Agent': 'ocs-llm-bridge/1.0',
+    'x-opencode-session': payload.session || 'ocs-llm-bridge'
   };
   const body = {
-    model: CFG.model || 'deepseek-flash',
+    model: CFG.model || 'deepseek-v4.1-flash',
     stream: false,
-    max_tokens: payload.maxTokens ?? CFG.maxTokens ?? 2048,
-    messages: payload.messages
+    max_tokens: payload.maxTokens ?? CFG.maxTokens ?? 4096,
+    messages: payload.messages,
+    // OpenCode Go (OpenAI 兼容接口) 用 reasoning_effort 控制思考档位；none 关闭思考
+    reasoning_effort: payload.thinking ? CFG.reasoningEffort || 'low' : 'none'
   };
 
-  if (payload.thinking) {
-    body.thinking = { type: 'enabled' };
-    body.reasoning_effort = CFG.reasoningEffort || 'high';
-  } else {
-    body.thinking = { type: 'disabled' };
-    body.temperature = 0;
-  }
-
-  if (payload.search) {
-    // 联网：必须声明 web tool；同时 response_format 必须缺省，否则 400
-    body.tools = [{ type: 'deepseek_web_search' }];
+  if (payload.tools && payload.tools.length) {
+    body.tools = payload.tools;
+    body.tool_choice = 'auto';
+    // 带 tools 时不带 response_format，避免与工具调用冲突；最终靠提示词+extractJson 取 JSON
   } else {
     body.response_format = { type: 'json_object' };
   }
 
-  const res = await fetch(url, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs)
-  });
+  let res;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(Math.max(1000, timeoutMs))
+    });
+  } catch (e) {
+    throw new Error(`模型请求失败: ${e.name === 'TimeoutError' ? '超时' : e.message}`);
+  }
 
   const text = await res.text();
   if (!res.ok) {
-    throw new Error(`DeepSeek HTTP ${res.status}: ${text.slice(0, 300)}`);
+    let detail = text.slice(0, 400);
+    try {
+      const ej = JSON.parse(text);
+      detail = ej.error?.message || ej.message || detail;
+    } catch {}
+    throw new Error(`模型 HTTP ${res.status}: ${detail}`);
   }
   let json;
   try {
     json = JSON.parse(text);
   } catch {
-    throw new Error(`DeepSeek 返回非 JSON: ${text.slice(0, 200)}`);
+    throw new Error(`模型返回非 JSON: ${text.slice(0, 200)}`);
   }
   const ch = json.choices && json.choices[0];
-  if (!ch) throw new Error('DeepSeek 响应缺少 choices[0]');
+  if (!ch) throw new Error('模型响应缺少 choices[0]');
   if (ch.finish_reason === 'length') throw new Error('回答被 max_tokens 截断');
-  const content = ch.message && ch.message.content;
-  if (!content) throw new Error('回答内容为空');
-  // 记录这一轮到底有没有真的联网（没联网时模型直接凭记忆答）
-  const searched =
-    Array.isArray(ch.message.server_tool_calls) && ch.message.server_tool_calls.length > 0;
-  return { content, searched };
+  const msg = ch.message || {};
+  const content = typeof msg.content === 'string' ? msg.content : '';
+  const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+  if (!content && !toolCalls.length) throw new Error('回答内容为空');
+  return { content, toolCalls, rawMessage: msg, finishReason: ch.finish_reason, searched: false };
+}
+
+/** 运行模型（需要时带 web_search 工具循环），返回最终文本和整理后的会话历史 */
+async function runModel({ messages, thinking, useSearch, deadline }) {
+  const base = messages;
+  let msgs = [...base];
+  const rem = () => Math.max(1200, deadline - Date.now());
+  if (!useSearch) {
+    const r = await callModel({ messages: msgs, thinking }, rem());
+    msgs.push({ role: 'assistant', content: r.content });
+    return { messages: msgs, content: r.content, searched: false };
+  }
+
+  let searched = false;
+  const maxRounds = 3;
+  for (let round = 0; round < maxRounds; round++) {
+    if (deadline - Date.now() < 3500) break;
+    const r = await callModel({ messages: msgs, thinking, tools: WEB_SEARCH_TOOL }, rem());
+    if (r.toolCalls.length) {
+      msgs.push(r.rawMessage);
+      for (const tc of r.toolCalls) {
+        let q = '';
+        try {
+          q = String(JSON.parse(tc.function?.arguments || '{}').query || '').trim();
+        } catch {}
+        let toolPayload;
+        if (tc.function?.name === 'web_search' && q) {
+          try {
+            const sr = await webSearch(q, Math.min(15000, Math.max(2500, deadline - Date.now() - 2000)));
+            if (sr.results.length) searched = true;
+            toolPayload = sr;
+            log(`   ↳ 搜索(${sr.results.length}${sr.source ? ',' + sr.source : ''}): ${q}`);
+          } catch (e) {
+            toolPayload = { query: q, results: [], error: e.message };
+            log(`   ↳ 搜索失败: ${q} ${e.message}`);
+          }
+        } else {
+          toolPayload = { error: 'invalid web_search call' };
+        }
+        msgs.push({ role: 'tool', tool_call_id: tc.id || `call_${round}`, content: JSON.stringify(toolPayload).slice(0, 14000) });
+      }
+      continue;
+    }
+    msgs.push({ role: 'assistant', content: r.content });
+    return { messages: msgs, content: r.content, searched };
+  }
+
+  // 工具轮次/时间用完：逼模型直接收尾
+  if (deadline - Date.now() > 2500) {
+    const r = await callModel(
+      {
+        messages: msgs.concat([
+          { role: 'user', content: '请根据已获得的信息直接给出最终答案 JSON：{"answers":["..."]}。不要再调用工具。' }
+        ]),
+        thinking
+      },
+      rem()
+    );
+    msgs.push({ role: 'assistant', content: r.content });
+    return { messages: msgs, content: r.content, searched };
+  }
+  return { messages: msgs, content: '', searched };
 }
 
 const inflight = new Map();
@@ -250,7 +508,8 @@ async function askInner({ title, options, type, thinking, search }) {
   const mode = type === 'judgement' ? 'text' : 'json';
   const useThinking = asBool(thinking, !!CFG.thinking);
   const useSearch = asBool(search, !!CFG.webSearch);
-  const timeoutMs = 52000; // 必须 < OCS 的 60 秒
+  const deadline = Date.now() + 50000; // 必须 < OCS 的 60 秒，留 10 秒余量
+  const rem = () => Math.max(1500, deadline - Date.now());
 
   const key = crypto
     .createHash('sha1')
@@ -267,26 +526,37 @@ async function askInner({ title, options, type, thinking, search }) {
     optionsList: opts
   });
 
-  const messages = [
-    { role: 'system', content: SYS },
+  const sys = useSearch ? `${SYS}\n${SEARCH_HINT}` : SYS;
+  const baseMessages = [
+    { role: 'system', content: sys },
     { role: 'user', content: userContent }
   ];
 
-  let r1 = await callModel({ messages, thinking: useThinking, search: useSearch }, timeoutMs);
-  let content = r1.content;
-  let searched = r1.searched;
+  let result = await runModel({ messages: baseMessages, thinking: useThinking, useSearch, deadline });
+  let content = result.content;
+  let searched = result.searched;
   let data = extractJson(content);
   let answers = Array.isArray(data && data.answers) ? data.answers.map((x) => String(x).trim()).filter(Boolean) : [];
 
-  // 联网模式没有 response_format 兜底，模型可能跑偏导致抠不出 JSON。
-  // 这时回退成「不联网 + json_object」再问一次，保证普通题一定有答案。
-  if (!answers.length && useSearch) {
+  // 带工具模式没有 response_format 兜底，模型可能跑偏导致抠不出 JSON。
+  // 这时回退成「不带工具 + json_object」再问一次，保证普通题一定有答案。
+  if (!answers.length && useSearch && deadline - Date.now() > 2500) {
     log('   ↳ 联网模式未得到有效 JSON，回退为不联网重试');
-    const rf = await callModel({ messages, thinking: useThinking, search: false }, timeoutMs);
+    const fbMessages =
+      result.messages && result.messages.length > baseMessages.length
+        ? [
+            ...result.messages,
+            {
+              role: 'user',
+              content: '请根据以上搜索结果直接给出最终答案，只输出 JSON：{"answers":["..."]}。不要解释，不要再调用工具。'
+            }
+          ]
+        : baseMessages;
+    const rf = await callModel({ messages: fbMessages, thinking: useThinking }, rem());
     content = rf.content;
-    searched = rf.searched;
     data = extractJson(content);
     answers = Array.isArray(data && data.answers) ? data.answers.map((x) => String(x).trim()).filter(Boolean) : [];
+    result = { ...result, messages: [...fbMessages, { role: 'assistant', content }] };
   }
 
   // 选择题：只要给了选项就做匹配校验（包括 OCS 没识别出题型的 type=unknown）
@@ -295,11 +565,10 @@ async function askInner({ title, options, type, thinking, search }) {
   const matchType = type || 'multiple';
   let bad = choiceLike && answers.length > 0 && answers.some((a) => resolveAnswer(a, opts, matchType).length === 0);
 
-  if (bad && opts.length) {
+  if (bad && opts.length && deadline - Date.now() > 2500) {
     log(`答案对不上选项，重试一次: ${JSON.stringify(answers)}`);
     const retryMessages = [
-      ...messages,
-      { role: 'assistant', content: JSON.stringify({ answers }) },
+      ...(result.messages && result.messages.length ? result.messages : baseMessages),
       {
         role: 'user',
         content:
@@ -308,9 +577,8 @@ async function askInner({ title, options, type, thinking, search }) {
           '\n请重新只输出 {"answers":["..."]}。'
       }
     ];
-    const r2 = await callModel({ messages: retryMessages, thinking: useThinking, search: useSearch }, timeoutMs);
+    const r2 = await callModel({ messages: retryMessages, thinking: useThinking }, rem());
     content = r2.content;
-    searched = r2.searched;
     data = extractJson(content);
     answers = Array.isArray(data && data.answers) ? data.answers.map((x) => String(x).trim()).filter(Boolean) : [];
   }
@@ -409,10 +677,13 @@ const server = http.createServer(async (req, res) => {
     res.end(
       JSON.stringify({
         ok: true,
+        provider: 'opencode-go',
         model: CFG.model,
-        keySet: !!CFG.apiKey && CFG.apiKey.startsWith('sk-'),
+        baseUrl: CFG.baseUrl || 'https://opencode.ai/inference/go/openai/v1/chat/completions',
+        keySet: !!CFG.apiKey && !CFG.apiKey.includes('REPLACE'),
         thinking: !!CFG.thinking,
         webSearch: !!CFG.webSearch,
+        searchBackend: 'opencode→sogou→bing',
         cacheSize: Object.keys(cache).length
       })
     );
@@ -458,6 +729,6 @@ const server = http.createServer(async (req, res) => {
 const PORT = CFG.port || 8787;
 server.listen(PORT, '127.0.0.1', () => {
   log(`中继已启动: http://127.0.0.1:${PORT}`);
-  log(`模型: ${CFG.model} | 思考: ${CFG.thinking ? '开' : '关'} | 联网: ${CFG.webSearch ? '开' : '关'}`);
+  log(`OpenCode Go 模型: ${CFG.model} | 思考: ${CFG.thinking ? '开' : '关'} | 联网: ${CFG.webSearch ? '开' : '关'}`);
   log(`自测页: http://127.0.0.1:${PORT}/  健康检查: http://127.0.0.1:${PORT}/health`);
 });

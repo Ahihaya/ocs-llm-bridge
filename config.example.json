@@ -1,8 +1,8 @@
 {
   "port": 8787,
-  "apiKey": "sk-REPLACE_WITH_YOUR_API_KEY",
-  "baseUrl": "https://api.deepseek.com/chat/completions",
-  "model": "deepseek-flash",
+  "apiKey": "oc_sk_REPLACE_WITH_YOUR_OPENCODE_API_KEY",
+  "baseUrl": "https://opencode.ai/inference/go/openai/v1/chat/completions",
+  "model": "deepseek-v4.1-flash",
   "school": "",
   "thinking": true,
   "reasoningEffort": "low",
